@@ -32,6 +32,7 @@ class BypassService : VpnService() {
     companion object {
         const val ACTION_START = "com.example.dpibypass.START"
         const val ACTION_STOP = "com.example.dpibypass.STOP"
+        const val ACTION_NEXT = "com.example.dpibypass.NEXT"
 
         private const val TAG = "DpiBypass"
         private const val CHANNEL = "bypass"
@@ -49,6 +50,7 @@ class BypassService : VpnService() {
     private val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile private var stopFlag = false
+    @Volatile private var nextRequested = false
     @Volatile private var fatalError: String? = null
     @Volatile private var worker: Thread? = null
 
@@ -65,6 +67,7 @@ class BypassService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> requestStop()
+            ACTION_NEXT -> nextRequested = true
             else -> begin()
         }
         return START_NOT_STICKY
@@ -146,11 +149,37 @@ class BypassService : VpnService() {
                 }
                 prefs.edit().putInt("last", idx).apply()
                 if (!tunnelUp) startTunnel()
-                Status.set(State.ON, "вариант ${idx + 1} из ${Strategies.ALL.size}")
+                val total = Strategies.ALL.size
+                Status.set(State.ON, "вариант ${idx + 1} из $total\n${Strategies.ALL[idx].title}")
 
+                // Пока работает, раз в WATCHDOG_MS проверяем связь. Если пользователь нажал
+                // «Другой вариант», переходим к следующему вручную и автоподбор больше не вмешивается.
+                var current = idx
+                var manual = false
                 var fails = 0
+                var waited = 0L
                 while (!stopFlag) {
-                    Thread.sleep(WATCHDOG_MS)
+                    Thread.sleep(500)
+                    waited += 500
+                    if (nextRequested) {
+                        nextRequested = false
+                        manual = true
+                        current = (current + 1) % total
+                        val ok = try {
+                            startTpws(Strategies.ALL[current])
+                        } catch (e: IOException) {
+                            false
+                        }
+                        prefs.edit().putInt("last", current).apply()
+                        val head = "вручную: вариант ${current + 1} из $total"
+                        val tail = if (ok) "" else "\n(этот вариант не запустился, нажмите ещё раз)"
+                        Status.set(State.ON, "$head\n${Strategies.ALL[current].title}$tail")
+                        waited = 0
+                        fails = 0
+                        continue
+                    }
+                    if (manual || waited < WATCHDOG_MS) continue
+                    waited = 0
                     if (check()) {
                         fails = 0
                     } else if (++fails >= 2) {

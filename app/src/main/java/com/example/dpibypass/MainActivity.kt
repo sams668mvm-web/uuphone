@@ -15,6 +15,7 @@ class MainActivity : Activity() {
 
     private lateinit var button: Button
     private lateinit var apps: Button
+    private lateinit var next: Button
     private lateinit var status: TextView
     private var lastCrash: String? = null
     private val onStatus: () -> Unit = { runOnUiThread { render() } }
@@ -26,8 +27,10 @@ class MainActivity : Activity() {
         setContentView(R.layout.activity_main)
         button = findViewById(R.id.toggle)
         apps = findViewById(R.id.apps)
+        next = findViewById(R.id.next)
         status = findViewById(R.id.status)
         button.setOnClickListener { onToggle() }
+        next.setOnClickListener { sendToService(BypassService.ACTION_NEXT) }
         apps.setOnClickListener { startActivity(Intent(this, AppsActivity::class.java)) }
 
         // Android 13+: без этого разрешения уведомление о работе обхода не показывается
@@ -87,6 +90,8 @@ class MainActivity : Activity() {
         val sel = Apps.selected(this)
         apps.text = if (sel.isEmpty()) "Приложения: все" else "Приложения: выбрано ${sel.size}"
         val running = Status.state == State.ON || Status.state == State.SEARCHING
+        next.isEnabled = Status.state == State.ON
+        next.alpha = if (next.isEnabled) 1f else 0.4f
         val stale = if (running && Status.applied != sel) {
             "\n\nСписок приложений изменён. Выключите и включите обход заново."
         } else {
