@@ -55,6 +55,7 @@ class BypassService : VpnService() {
     @Volatile private var worker: Thread? = null
 
     private var tpws: Process? = null
+    private val tpwsTail = java.util.ArrayDeque<String>()
     private var tun: ParcelFileDescriptor? = null
     private var tunnelUp = false
     private var lastLaunchError = ""
@@ -150,7 +151,8 @@ class BypassService : VpnService() {
                 prefs.edit().putInt("last", idx).apply()
                 if (!tunnelUp) startTunnel()
                 val total = Strategies.ALL.size
-                Status.set(State.ON, "вариант ${idx + 1} из $total\n${Strategies.ALL[idx].title}")
+                var base = "вариант ${idx + 1} из $total\n${Strategies.ALL[idx].title}"
+                Status.set(State.ON, base + diag())
 
                 // Пока работает, раз в WATCHDOG_MS проверяем связь. Если пользователь нажал
                 // «Другой вариант», переходим к следующему вручную и автоподбор больше не вмешивается.
@@ -158,6 +160,7 @@ class BypassService : VpnService() {
                 var manual = false
                 var fails = 0
                 var waited = 0L
+                var ticks = 0
                 while (!stopFlag) {
                     Thread.sleep(500)
                     waited += 500
@@ -173,11 +176,14 @@ class BypassService : VpnService() {
                         prefs.edit().putInt("last", current).apply()
                         val head = "вручную: вариант ${current + 1} из $total"
                         val tail = if (ok) "" else "\n(этот вариант не запустился, нажмите ещё раз)"
-                        Status.set(State.ON, "$head\n${Strategies.ALL[current].title}$tail")
+                        base = "$head\n${Strategies.ALL[current].title}$tail"
+                        Status.set(State.ON, base + diag())
                         waited = 0
                         fails = 0
                         continue
                     }
+                    ticks++
+                    if (ticks % 4 == 0) Status.set(State.ON, base + diag())
                     if (manual || waited < WATCHDOG_MS) continue
                     waited = 0
                     if (check()) {
@@ -222,10 +228,32 @@ class BypassService : VpnService() {
         return -1
     }
 
+    // ---------- диагностика для экрана ----------
+
+    private fun kb(v: Long): String = if (v < 1024) "$v Б" else "${v / 1024} КБ"
+
+    private fun diag(): String {
+        val sb = StringBuilder()
+        sb.append("\nAndroid ${Build.VERSION.RELEASE}, ${Build.MODEL}")
+        try {
+            val st = TProxyService.TProxyGetStats()
+            if (st != null && st.size >= 4) {
+                sb.append("\ntx: ${st[0]} пак., ${kb(st[1])}; rx: ${st[2]} пак., ${kb(st[3])}")
+            }
+        } catch (e: Throwable) {
+            sb.append("\nстатистика туннеля недоступна")
+        }
+        synchronized(tpwsTail) {
+            for (l in tpwsTail) sb.append("\ntpws: ").append(l)
+        }
+        return sb.toString()
+    }
+
     // ---------- tpws ----------
 
     private fun startTpws(s: Strategy): Boolean {
         stopTpws()
+        synchronized(tpwsTail) { tpwsTail.clear() }
         val bin = File(applicationInfo.nativeLibraryDir, "libtpws.so")
         if (!bin.exists()) throw IllegalStateException("в приложении нет libtpws.so (нативная сборка не выполнена)")
 
@@ -238,7 +266,13 @@ class BypassService : VpnService() {
         tpws = p
         Thread {
             try {
-                p.inputStream.bufferedReader().forEachLine { Log.d(TAG, "tpws: $it") }
+                p.inputStream.bufferedReader().forEachLine {
+                    Log.d(TAG, "tpws: $it")
+                    synchronized(tpwsTail) {
+                        tpwsTail.addLast(it.take(70))
+                        while (tpwsTail.size > 4) tpwsTail.removeFirst()
+                    }
+                }
             } catch (e: Exception) {
                 Log.d(TAG, "tpws log closed")
             }
