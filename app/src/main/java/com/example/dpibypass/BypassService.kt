@@ -55,6 +55,7 @@ class BypassService : VpnService() {
     @Volatile private var worker: Thread? = null
 
     private var tpws: Process? = null
+    private var front: SocksFront? = null
     private val tpwsTail = java.util.ArrayDeque<String>()
     private var tun: ParcelFileDescriptor? = null
     private var tunnelUp = false
@@ -112,6 +113,8 @@ class BypassService : VpnService() {
 
     private fun teardown() {
         stopTpws()
+        front?.stop()
+        front = null
         if (tunnelUp) {
             try {
                 TProxyService.TProxyStopService()
@@ -139,6 +142,7 @@ class BypassService : VpnService() {
     private fun runLoop() {
         try {
             val prefs = getSharedPreferences("bypass", MODE_PRIVATE)
+            front = SocksFront(Strategies.PORT, Strategies.TPWS_PORT).also { it.start() }
             while (!stopFlag) {
                 val idx = findWorkingStrategy(prefs.getInt("last", 0))
                 if (idx < 0) {
@@ -232,6 +236,27 @@ class BypassService : VpnService() {
 
     private fun kb(v: Long): String = if (v < 1024) "$v Б" else "${v / 1024} КБ"
 
+    /** Последние интересные строки журнала туннеля (ошибки, DNS), иначе просто последние. */
+    private fun hevTail(): List<String> {
+        return try {
+            val f = hevLog()
+            if (!f.exists()) return emptyList()
+            java.io.RandomAccessFile(f, "r").use { raf ->
+                val len = raf.length()
+                val size = minOf(len, 12_000L).toInt()
+                val buf = ByteArray(size)
+                raf.seek(len - size)
+                raf.readFully(buf)
+                val lines = String(buf, Charsets.UTF_8).lines().filter { it.isNotBlank() }.map { it.trim().takeLast(80) }
+                val keys = listOf("fail", "error", "err", "refus", "timeout", "reset", "unreach", "dns", "drop")
+                val hot = lines.filter { l -> keys.any { l.lowercase().contains(it) } }
+                (if (hot.isNotEmpty()) hot else lines).takeLast(5)
+            }
+        } catch (e: Throwable) {
+            emptyList()
+        }
+    }
+
     private fun diag(): String {
         val sb = StringBuilder()
         sb.append("\nAndroid ${Build.VERSION.RELEASE}, ${Build.MODEL}")
@@ -246,12 +271,24 @@ class BypassService : VpnService() {
         synchronized(tpwsTail) {
             for (l in tpwsTail) sb.append("\ntpws: ").append(l)
         }
+        front?.let {
+            sb.append("\nфасад: принято ${it.accepted.get()}, IPv6 отклонено ${it.v6Rejected.get()}, ")
+            sb.append("DNS-ошибок ${it.dnsFailed.get()}, ошибок tpws ${it.upstreamFailed.get()}")
+        }
+        for (l in hevTail()) sb.append("\nhev: ").append(l)
         return sb.toString()
     }
 
     // ---------- tpws ----------
 
+    /** Запускает tpws с подробным журналом; если такой флаг не поддержан, повторяет без него. */
     private fun startTpws(s: Strategy): Boolean {
+        if (launchTpws(s, true)) return true
+        val dead = tpws?.alive() != true
+        return if (dead && !stopFlag) launchTpws(s, false) else false
+    }
+
+    private fun launchTpws(s: Strategy, debug: Boolean): Boolean {
         stopTpws()
         synchronized(tpwsTail) { tpwsTail.clear() }
         val bin = File(applicationInfo.nativeLibraryDir, "libtpws.so")
@@ -259,7 +296,8 @@ class BypassService : VpnService() {
 
         val cmd = ArrayList<String>()
         cmd += bin.absolutePath
-        cmd += listOf("--socks", "--port=${Strategies.PORT}", "--bind-addr=127.0.0.1")
+        cmd += listOf("--socks", "--port=${Strategies.TPWS_PORT}", "--bind-addr=127.0.0.1")
+        if (debug) cmd += "--debug=1"
         cmd += s.args
 
         val p = ProcessBuilder(cmd).redirectErrorStream(true).start()
@@ -269,8 +307,8 @@ class BypassService : VpnService() {
                 p.inputStream.bufferedReader().forEachLine {
                     Log.d(TAG, "tpws: $it")
                     synchronized(tpwsTail) {
-                        tpwsTail.addLast(it.take(70))
-                        while (tpwsTail.size > 4) tpwsTail.removeFirst()
+                        tpwsTail.addLast(it.take(80))
+                        while (tpwsTail.size > 6) tpwsTail.removeFirst()
                     }
                 }
             } catch (e: Exception) {
@@ -301,7 +339,7 @@ class BypassService : VpnService() {
 
     private fun portOpen(): Boolean =
         try {
-            Socket().use { it.connect(InetSocketAddress("127.0.0.1", Strategies.PORT), 200) }
+            Socket().use { it.connect(InetSocketAddress("127.0.0.1", Strategies.TPWS_PORT), 200) }
             true
         } catch (e: Exception) {
             false
@@ -329,7 +367,10 @@ class BypassService : VpnService() {
 
     // ---------- tun + hev-socks5-tunnel ----------
 
+    private fun hevLog() = File(filesDir, "hev.log")
+
     private fun startTunnel() {
+        hevLog().delete()
         val cfg = File(filesDir, "hev.yml")
         // DNS запросы приложений перехватывает mapdns внутри hev-socks5-tunnel:
         // приложению возвращается «фиктивный» IP, а в SOCKS5 уходит имя домена,
@@ -353,7 +394,8 @@ class BypassService : VpnService() {
               cache-size: 10000
             misc:
               task-stack-size: 24576
-              log-level: warn
+              log-file: ${hevLog().absolutePath}
+              log-level: debug
             """.trimIndent() + "\n"
         )
 

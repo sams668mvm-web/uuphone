@@ -1,0 +1,248 @@
+package com.example.dpibypass
+
+import java.io.IOException
+import java.io.InputStream
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Локальный SOCKS5-фасад перед tpws.
+ *
+ * Зачем: tpws сам превращает домен в адрес и может выбрать IPv6, которого в сети нет
+ * («Network is unreachable»). Фасад превращает домен в IPv4 сам и передаёт tpws уже готовый
+ * IPv4-адрес. Запросы с IPv6-адресом и UDP отклоняются сразу, чтобы приложение быстро
+ * переключилось на IPv4/TCP, а не ждало таймаута.
+ */
+class SocksFront(private val port: Int, private val upstreamPort: Int) {
+
+    val accepted = AtomicInteger()
+    val v6Rejected = AtomicInteger()
+    val dnsFailed = AtomicInteger()
+    val upstreamFailed = AtomicInteger()
+
+    private val pool = Executors.newCachedThreadPool()
+    private val active = ConcurrentHashMap.newKeySet<Socket>()
+    private val cache = ConcurrentHashMap<String, Pair<Long, ByteArray>>()
+
+    @Volatile private var server: ServerSocket? = null
+    @Volatile private var running = false
+
+    private val loopback: InetAddress = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
+
+    fun start() {
+        val s = ServerSocket()
+        s.reuseAddress = true
+        s.bind(InetSocketAddress(loopback, port))
+        server = s
+        running = true
+        pool.execute {
+            while (running) {
+                val c = try {
+                    s.accept()
+                } catch (e: IOException) {
+                    break
+                }
+                pool.execute { handle(c) }
+            }
+        }
+    }
+
+    fun stop() {
+        running = false
+        try {
+            server?.close()
+        } catch (e: IOException) {
+            // уже закрыт
+        }
+        server = null
+        for (s in active) closeQuietly(s)
+        active.clear()
+        pool.shutdownNow()
+    }
+
+    private fun handle(c: Socket) {
+        accepted.incrementAndGet()
+        active.add(c)
+        var up: Socket? = null
+        try {
+            c.tcpNoDelay = true
+            c.soTimeout = 15_000
+            val cin = c.getInputStream()
+            val cout = c.getOutputStream()
+
+            // приветствие: VER, число методов, методы
+            if (cin.readU() != 5) return
+            cin.readN(cin.readU())
+            cout.write(byteArrayOf(5, 0))
+            cout.flush()
+
+            // запрос: VER, CMD, RSV, ATYP
+            if (cin.readU() != 5) return
+            val cmd = cin.readU()
+            cin.readU()
+            val atyp = cin.readU()
+            if (cmd != 1) {
+                // UDP ASSOCIATE и прочее не поддерживаются
+                reply(cout, 7)
+                return
+            }
+            val ip: ByteArray = when (atyp) {
+                1 -> cin.readN(4)
+                3 -> {
+                    val name = String(cin.readN(cin.readU()), Charsets.ISO_8859_1)
+                    val r = resolve4(name)
+                    if (r == null) {
+                        dnsFailed.incrementAndGet()
+                        reply(cout, 4)
+                        return
+                    }
+                    r
+                }
+                else -> {
+                    // IPv6 и неизвестные типы адресов: сразу отказ
+                    v6Rejected.incrementAndGet()
+                    reply(cout, 8)
+                    return
+                }
+            }
+            val port = (cin.readU() shl 8) or cin.readU()
+
+            // соединение с tpws и передача ему IPv4-адреса
+            val u = Socket()
+            up = u
+            active.add(u)
+            u.tcpNoDelay = true
+            u.connect(InetSocketAddress(loopback, upstreamPort), 3000)
+            u.soTimeout = 15_000
+            val uin = u.getInputStream()
+            val uout = u.getOutputStream()
+            uout.write(byteArrayOf(5, 1, 0))
+            uout.flush()
+            if (uin.readU() != 5 || uin.readU() != 0) {
+                upstreamFailed.incrementAndGet()
+                reply(cout, 1)
+                return
+            }
+            uout.write(
+                byteArrayOf(
+                    5, 1, 0, 1, ip[0], ip[1], ip[2], ip[3],
+                    (port shr 8).toByte(), (port and 0xFF).toByte()
+                )
+            )
+            uout.flush()
+            if (uin.readU() != 5) {
+                upstreamFailed.incrementAndGet()
+                reply(cout, 1)
+                return
+            }
+            val rep = uin.readU()
+            uin.readU()
+            when (uin.readU()) {
+                1 -> uin.readN(4)
+                3 -> uin.readN(uin.readU())
+                4 -> uin.readN(16)
+                else -> uin.readN(0)
+            }
+            uin.readN(2)
+            if (rep != 0) {
+                upstreamFailed.incrementAndGet()
+                reply(cout, rep)
+                return
+            }
+            reply(cout, 0)
+
+            c.soTimeout = 0
+            u.soTimeout = 0
+            pipe(c, u)
+        } catch (e: IOException) {
+            // соединение оборвалось, это нормально
+        } finally {
+            closeQuietly(c)
+            closeQuietly(up)
+            active.remove(c)
+            if (up != null) active.remove(up)
+        }
+    }
+
+    /** Гоним данные в обе стороны; когда любая сторона закрылась, закрываем обе. */
+    private fun pipe(a: Socket, b: Socket) {
+        pool.execute {
+            copy(a, b)
+            closeQuietly(a)
+            closeQuietly(b)
+        }
+        copy(b, a)
+        closeQuietly(a)
+        closeQuietly(b)
+    }
+
+    private fun copy(from: Socket, to: Socket) {
+        val buf = ByteArray(16 * 1024)
+        try {
+            val i = from.getInputStream()
+            val o = to.getOutputStream()
+            while (true) {
+                val n = i.read(buf)
+                if (n < 0) break
+                o.write(buf, 0, n)
+                o.flush()
+            }
+        } catch (e: IOException) {
+            // одна из сторон закрылась
+        }
+    }
+
+    private fun resolve4(name: String): ByteArray? {
+        val now = System.currentTimeMillis()
+        val hit = cache[name]
+        if (hit != null && now - hit.first < 60_000) return hit.second
+        val addr = try {
+            InetAddress.getAllByName(name).filterIsInstance<Inet4Address>().firstOrNull()
+        } catch (e: IOException) {
+            null
+        }
+        val bytes = addr?.address ?: return null
+        cache[name] = Pair(now, bytes)
+        return bytes
+    }
+
+    private fun reply(out: java.io.OutputStream, code: Int) {
+        try {
+            out.write(byteArrayOf(5, code.toByte(), 0, 1, 0, 0, 0, 0, 0, 0))
+            out.flush()
+        } catch (e: IOException) {
+            // клиент уже ушёл
+        }
+    }
+
+    private fun closeQuietly(s: Socket?) {
+        try {
+            s?.close()
+        } catch (e: IOException) {
+            // не страшно
+        }
+    }
+
+    private fun InputStream.readU(): Int {
+        val v = read()
+        if (v < 0) throw IOException("eof")
+        return v
+    }
+
+    private fun InputStream.readN(n: Int): ByteArray {
+        val b = ByteArray(n)
+        var o = 0
+        while (o < n) {
+            val r = read(b, o, n - o)
+            if (r < 0) throw IOException("eof")
+            o += r
+        }
+        return b
+    }
+}

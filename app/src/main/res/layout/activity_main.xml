@@ -51,5 +51,5 @@
         android:layout_marginTop="24dp"
         android:gravity="center"
         android:textColor="#B0B8C8"
-        android:textSize="16sp" />
+        android:textSize="12sp" />
 </LinearLayout>
