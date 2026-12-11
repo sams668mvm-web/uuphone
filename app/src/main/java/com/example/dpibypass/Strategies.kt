@@ -1,0 +1,30 @@
+package com.example.dpibypass
+
+/** Один набор параметров tpws. Приложение перебирает их по порядку и оставляет рабочий. */
+data class Strategy(val args: List<String>) {
+    val title: String
+        get() = if (args.isEmpty()) "без обхода" else args.joinToString(" ")
+}
+
+object Strategies {
+    /** Локальный SOCKS5-порт, на котором слушает tpws. */
+    const val PORT = 1080
+
+    /**
+     * Список можно свободно менять. Если какой-то флаг не поддерживается вашей версией tpws,
+     * процесс сразу завершится, и приложение просто перейдёт к следующему варианту.
+     * Актуальный список флагов: tpws --help (или docs в репозитории zapret).
+     */
+    val ALL: List<Strategy> = listOf(
+        Strategy(listOf("--split-pos=1,midsld", "--disorder")),
+        Strategy(listOf("--split-pos=1,midsld")),
+        Strategy(listOf("--split-pos=2", "--disorder")),
+        Strategy(listOf("--split-pos=2")),
+        Strategy(listOf("--tlsrec=midsld", "--split-pos=1")),
+        Strategy(listOf("--tlsrec=midsld")),
+        Strategy(listOf("--split-pos=1,midsld", "--oob")),
+        Strategy(listOf("--split-pos=2", "--oob")),
+        Strategy(listOf("--mss=88")),
+        Strategy(emptyList())
+    )
+}
