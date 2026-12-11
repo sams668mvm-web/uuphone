@@ -269,13 +269,17 @@ class BypassService : VpnService() {
             sb.append("\nстатистика туннеля недоступна")
         }
         synchronized(tpwsTail) {
-            for (l in tpwsTail) sb.append("\ntpws: ").append(l)
+            for (l in tpwsTail.toList().takeLast(2)) sb.append("\ntpws: ").append(l)
         }
         front?.let {
             sb.append("\nфасад: принято ${it.accepted.get()}, IPv6 отклонено ${it.v6Rejected.get()}, ")
             sb.append("DNS-ошибок ${it.dnsFailed.get()}, ошибок tpws ${it.upstreamFailed.get()}")
+            val dn = it.dnsFails()
+            if (dn.isNotEmpty()) sb.append("\nнет DNS: ").append(dn.joinToString(", "))
+            for (l in it.liveSummary()) sb.append("\nоткрыто: ").append(l)
+            for (l in it.recent()) sb.append("\nитог: ").append(l)
         }
-        for (l in hevTail()) sb.append("\nhev: ").append(l)
+        for (l in hevTail().takeLast(1)) sb.append("\nhev: ").append(l)
         return sb.toString()
     }
 

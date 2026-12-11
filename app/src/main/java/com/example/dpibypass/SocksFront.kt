@@ -10,6 +10,7 @@ import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Локальный SOCKS5-фасад перед tpws.
@@ -25,6 +26,40 @@ class SocksFront(private val port: Int, private val upstreamPort: Int) {
     val v6Rejected = AtomicInteger()
     val dnsFailed = AtomicInteger()
     val upstreamFailed = AtomicInteger()
+
+    /** Одно проходящее соединение: адрес, счётчики байт и время начала. */
+    private class Conn(val name: String, val port: Int) {
+        val up = AtomicLong()
+        val down = AtomicLong()
+        val t0 = System.currentTimeMillis()
+    }
+
+    private val interesting = Regex(
+        "youtube|youtu\\.be|googlevideo|googleapis|ytimg|ggpht|gstatic|gvt1|gvt2|google",
+        RegexOption.IGNORE_CASE
+    )
+    private val live = ConcurrentHashMap.newKeySet<Conn>()
+    private val finished = java.util.concurrent.ConcurrentLinkedDeque<String>()
+    private val dnsFailNames = java.util.concurrent.ConcurrentLinkedDeque<String>()
+
+    private fun note(s: String) {
+        finished.addLast(s)
+        while (finished.size > 5) finished.pollFirst()
+    }
+
+    /** Соединения к Google/YouTube, которые прямо сейчас открыты: адрес, байты туда и обратно, возраст. */
+    fun liveSummary(): List<String> {
+        val now = System.currentTimeMillis()
+        return live.sortedBy { it.t0 }.takeLast(4).map {
+            "${it.name}:${it.port} ↑${it.up.get()} ↓${it.down.get()} ${(now - it.t0) / 1000}с"
+        }
+    }
+
+    /** Завершённые соединения к Google/YouTube. */
+    fun recent(): List<String> = finished.toList().takeLast(4)
+
+    /** Домены, для которых не нашёлся IPv4-адрес. */
+    fun dnsFails(): List<String> = dnsFailNames.toList().takeLast(4)
 
     private val pool = Executors.newCachedThreadPool()
     private val active = ConcurrentHashMap.newKeySet<Socket>()
@@ -92,13 +127,20 @@ class SocksFront(private val port: Int, private val upstreamPort: Int) {
                 reply(cout, 7)
                 return
             }
+            var name = ""
             val ip: ByteArray = when (atyp) {
-                1 -> cin.readN(4)
+                1 -> {
+                    val b = cin.readN(4)
+                    name = b.joinToString(".") { (it.toInt() and 0xFF).toString() }
+                    b
+                }
                 3 -> {
-                    val name = String(cin.readN(cin.readU()), Charsets.ISO_8859_1)
+                    name = String(cin.readN(cin.readU()), Charsets.ISO_8859_1)
                     val r = resolve4(name)
                     if (r == null) {
                         dnsFailed.incrementAndGet()
+                        dnsFailNames.addLast(name)
+                        while (dnsFailNames.size > 6) dnsFailNames.pollFirst()
                         reply(cout, 4)
                         return
                     }
@@ -159,7 +201,14 @@ class SocksFront(private val port: Int, private val upstreamPort: Int) {
 
             c.soTimeout = 0
             u.soTimeout = 0
-            pipe(c, u)
+            val conn = Conn(name, port)
+            val watch = interesting.containsMatchIn(name)
+            if (watch) live.add(conn)
+            pipe(c, u, conn)
+            if (watch) {
+                live.remove(conn)
+                note("${conn.name}:${conn.port} ↑${conn.up.get()} ↓${conn.down.get()} ${(System.currentTimeMillis() - conn.t0) / 1000}с")
+            }
         } catch (e: IOException) {
             // соединение оборвалось, это нормально
         } finally {
@@ -171,18 +220,18 @@ class SocksFront(private val port: Int, private val upstreamPort: Int) {
     }
 
     /** Гоним данные в обе стороны; когда любая сторона закрылась, закрываем обе. */
-    private fun pipe(a: Socket, b: Socket) {
+    private fun pipe(a: Socket, b: Socket, conn: Conn) {
         pool.execute {
-            copy(a, b)
+            copy(a, b, conn.up)
             closeQuietly(a)
             closeQuietly(b)
         }
-        copy(b, a)
+        copy(b, a, conn.down)
         closeQuietly(a)
         closeQuietly(b)
     }
 
-    private fun copy(from: Socket, to: Socket) {
+    private fun copy(from: Socket, to: Socket, counter: AtomicLong) {
         val buf = ByteArray(16 * 1024)
         try {
             val i = from.getInputStream()
@@ -192,6 +241,7 @@ class SocksFront(private val port: Int, private val upstreamPort: Int) {
                 if (n < 0) break
                 o.write(buf, 0, n)
                 o.flush()
+                counter.addAndGet(n.toLong())
             }
         } catch (e: IOException) {
             // одна из сторон закрылась
