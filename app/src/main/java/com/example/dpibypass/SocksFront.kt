@@ -28,7 +28,7 @@ class SocksFront(private val port: Int, private val upstreamPort: Int) {
     val upstreamFailed = AtomicInteger()
 
     /** Одно проходящее соединение: адрес, счётчики байт и время начала. */
-    private class Conn(val name: String, val port: Int) {
+    private class Conn(val name: String, val ip: String, val port: Int) {
         val up = AtomicLong()
         val down = AtomicLong()
         val t0 = System.currentTimeMillis()
@@ -51,7 +51,7 @@ class SocksFront(private val port: Int, private val upstreamPort: Int) {
     fun liveSummary(): List<String> {
         val now = System.currentTimeMillis()
         return live.sortedBy { it.t0 }.takeLast(4).map {
-            "${it.name}:${it.port} ↑${it.up.get()} ↓${it.down.get()} ${(now - it.t0) / 1000}с"
+            "${it.name}→${it.ip}:${it.port} ↑${it.up.get()} ↓${it.down.get()} ${(now - it.t0) / 1000}с"
         }
     }
 
@@ -201,13 +201,13 @@ class SocksFront(private val port: Int, private val upstreamPort: Int) {
 
             c.soTimeout = 0
             u.soTimeout = 0
-            val conn = Conn(name, port)
+            val conn = Conn(name, ip.joinToString(".") { (it.toInt() and 0xFF).toString() }, port)
             val watch = interesting.containsMatchIn(name)
             if (watch) live.add(conn)
             pipe(c, u, conn)
             if (watch) {
                 live.remove(conn)
-                note("${conn.name}:${conn.port} ↑${conn.up.get()} ↓${conn.down.get()} ${(System.currentTimeMillis() - conn.t0) / 1000}с")
+                note("${conn.name}→${conn.ip}:${conn.port} ↑${conn.up.get()} ↓${conn.down.get()} ${(System.currentTimeMillis() - conn.t0) / 1000}с")
             }
         } catch (e: IOException) {
             // соединение оборвалось, это нормально
@@ -222,13 +222,50 @@ class SocksFront(private val port: Int, private val upstreamPort: Int) {
     /** Гоним данные в обе стороны; когда любая сторона закрылась, закрываем обе. */
     private fun pipe(a: Socket, b: Socket, conn: Conn) {
         pool.execute {
-            copy(a, b, conn.up)
+            if (forwardFirst(a, b, conn.up)) copy(a, b, conn.up)
             closeQuietly(a)
             closeQuietly(b)
         }
         copy(b, a, conn.down)
         closeQuietly(a)
         closeQuietly(b)
+    }
+
+    /**
+     * Первый блок от приложения (обычно TLS ClientHello) собираем целиком и отдаём tpws одним куском.
+     * Иначе большой ClientHello (1,5-2,5 КБ у современных приложений) может прийти двумя частями,
+     * tpws не опознает его и не применит обход.
+     */
+    private fun forwardFirst(from: Socket, to: Socket, counter: AtomicLong): Boolean {
+        try {
+            val i = from.getInputStream()
+            val o = to.getOutputStream()
+            val buf = ByteArray(16 * 1024 + 5)
+            var have = i.read(buf)
+            if (have < 0) return false
+            if (have >= 5 && buf[0].toInt() == 0x16) {
+                val need = 5 + (((buf[3].toInt() and 0xFF) shl 8) or (buf[4].toInt() and 0xFF))
+                if (need <= buf.size) {
+                    from.soTimeout = 300
+                    try {
+                        while (have < need) {
+                            val r = i.read(buf, have, need - have)
+                            if (r < 0) break
+                            have += r
+                        }
+                    } catch (e: java.net.SocketTimeoutException) {
+                        // остальное не пришло, отправляем что есть
+                    }
+                    from.soTimeout = 0
+                }
+            }
+            o.write(buf, 0, have)
+            o.flush()
+            counter.addAndGet(have.toLong())
+            return true
+        } catch (e: IOException) {
+            return false
+        }
     }
 
     private fun copy(from: Socket, to: Socket, counter: AtomicLong) {
@@ -252,12 +289,12 @@ class SocksFront(private val port: Int, private val upstreamPort: Int) {
         val now = System.currentTimeMillis()
         val hit = cache[name]
         if (hit != null && now - hit.first < 60_000) return hit.second
-        val addr = try {
-            InetAddress.getAllByName(name).filterIsInstance<Inet4Address>().firstOrNull()
+        // сначала публичные DNS напрямую; если они недоступны или не знают имя, системный
+        val bytes = Dns.resolveA(name) ?: try {
+            InetAddress.getAllByName(name).filterIsInstance<Inet4Address>().firstOrNull()?.address
         } catch (e: IOException) {
             null
-        }
-        val bytes = addr?.address ?: return null
+        } ?: return null
         cache[name] = Pair(now, bytes)
         return bytes
     }
