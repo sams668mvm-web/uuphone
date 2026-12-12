@@ -285,13 +285,20 @@ class SocksFront(private val port: Int, private val upstreamPort: Int) {
         }
     }
 
+    /**
+     * Серверы Google отвечают на любое своё имя по любому адресу. Адрес именно youtubei.googleapis.com
+     * у провайдера может не работать, поэтому для него берём адрес соседнего рабочего имени.
+     */
+    private val alias = mapOf("youtubei.googleapis.com" to "android.googleapis.com")
+
     private fun resolve4(name: String): ByteArray? {
         val now = System.currentTimeMillis()
         val hit = cache[name]
         if (hit != null && now - hit.first < 60_000) return hit.second
         // сначала публичные DNS напрямую; если они недоступны или не знают имя, системный
-        val bytes = Dns.resolveA(name) ?: try {
-            InetAddress.getAllByName(name).filterIsInstance<Inet4Address>().firstOrNull()?.address
+        val lookup = alias[name] ?: name
+        val bytes = Dns.resolveA(lookup) ?: try {
+            InetAddress.getAllByName(lookup).filterIsInstance<Inet4Address>().firstOrNull()?.address
         } catch (e: IOException) {
             null
         } ?: return null

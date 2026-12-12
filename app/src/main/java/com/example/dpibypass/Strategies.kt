@@ -19,7 +19,12 @@ object Strategies {
      * Актуальный список флагов: tpws --help (или docs в репозитории zapret).
      */
     val ALL: List<Strategy> = listOf(
-        // На телефонах приложению YouTube подходит дробление TLS-записи, поэтому эти варианты первые
+        // Варианты, режущие внутри первой части имени (youtubei.googleapis.com режется по слову youtubei)
+        Strategy(listOf("--split-pos=host+3,midsld", "--disorder")),
+        Strategy(listOf("--split-pos=host+3,midsld")),
+        Strategy(listOf("--tlsrec=host+3", "--split-pos=host+3")),
+        Strategy(listOf("--split-pos=1,host+3,midsld")),
+        // Дробление TLS-записи
         Strategy(listOf("--tlsrec=midsld", "--split-pos=1")),
         Strategy(listOf("--tlsrec=midsld")),
         Strategy(listOf("--tlsrec=sniext+1", "--split-pos=1")),

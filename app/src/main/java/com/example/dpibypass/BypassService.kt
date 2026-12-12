@@ -43,7 +43,8 @@ class BypassService : VpnService() {
         // Подходит любой HTTP-ответ: нам важно, что TLS-соединение вообще установилось.
         private val CHECK_URLS = listOf(
             "https://www.youtube.com/generate_204",
-            "https://redirector.googlevideo.com/generate_204"
+            "https://redirector.googlevideo.com/generate_204",
+            "https://youtubei.googleapis.com/generate_204"
         )
     }
 
@@ -144,7 +145,7 @@ class BypassService : VpnService() {
             val prefs = getSharedPreferences("bypass", MODE_PRIVATE)
             front = SocksFront(Strategies.PORT, Strategies.TPWS_PORT).also { it.start() }
             while (!stopFlag) {
-                val idx = findWorkingStrategy(prefs.getInt("last2", 0))
+                val idx = findWorkingStrategy(prefs.getInt("last3", 0))
                 if (idx < 0) {
                     if (stopFlag) break
                     val why = if (lastLaunchError.isEmpty()) "" else " ($lastLaunchError)"
@@ -152,7 +153,7 @@ class BypassService : VpnService() {
                     Thread.sleep(20_000)
                     continue
                 }
-                prefs.edit().putInt("last2", idx).apply()
+                prefs.edit().putInt("last3", idx).apply()
                 if (!tunnelUp) startTunnel()
                 val total = Strategies.ALL.size
                 var base = "вариант ${idx + 1} из $total\n${Strategies.ALL[idx].title}"
@@ -177,7 +178,7 @@ class BypassService : VpnService() {
                         } catch (e: IOException) {
                             false
                         }
-                        prefs.edit().putInt("last2", current).apply()
+                        prefs.edit().putInt("last3", current).apply()
                         val head = "вручную: вариант ${current + 1} из $total"
                         val tail = if (ok) "" else "\n(этот вариант не запустился, нажмите ещё раз)"
                         base = "$head\n${Strategies.ALL[current].title}$tail"
