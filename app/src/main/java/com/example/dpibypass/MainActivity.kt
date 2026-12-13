@@ -4,19 +4,28 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.view.View
 import android.widget.Button
+import android.widget.ImageButton
 import android.widget.TextView
+import android.widget.Toast
 
-/** Кнопка «Включить / Выключить», строка состояния и переход к выбору приложений. */
+/** Большая кнопка питания, статус, переход в настройки; диагностика спрятана под кнопкой. */
 class MainActivity : Activity() {
 
-    private lateinit var button: Button
-    private lateinit var apps: Button
+    private lateinit var power: ImageButton
+    private lateinit var settings: Button
     private lateinit var next: Button
-    private lateinit var status: TextView
+    private lateinit var state: TextView
+    private lateinit var sub: TextView
+    private lateinit var diagToggle: TextView
+    private lateinit var diagBox: View
+    private lateinit var diag: TextView
     private var lastCrash: String? = null
     private val onStatus: () -> Unit = { runOnUiThread { render() } }
 
@@ -25,13 +34,20 @@ class MainActivity : Activity() {
         CrashLog.install(applicationContext)
         lastCrash = CrashLog.take(this)
         setContentView(R.layout.activity_main)
-        button = findViewById(R.id.toggle)
-        apps = findViewById(R.id.apps)
+        power = findViewById(R.id.power)
+        settings = findViewById(R.id.settings)
         next = findViewById(R.id.next)
-        status = findViewById(R.id.status)
-        button.setOnClickListener { onToggle() }
+        state = findViewById(R.id.state)
+        sub = findViewById(R.id.sub)
+        diagToggle = findViewById(R.id.diag_toggle)
+        diagBox = findViewById(R.id.diag_box)
+        diag = findViewById(R.id.diag)
+        power.setOnClickListener { onToggle() }
         next.setOnClickListener { sendToService(BypassService.ACTION_NEXT) }
-        apps.setOnClickListener { startActivity(Intent(this, AppsActivity::class.java)) }
+        settings.setOnClickListener { startActivity(Intent(this, AppsActivity::class.java)) }
+        diagToggle.setOnClickListener { setDiagVisible(diagBox.visibility != View.VISIBLE) }
+        // После сбоя сразу показываем подробности
+        if (lastCrash != null) setDiagVisible(true)
 
         // Android 13+: без этого разрешения уведомление о работе обхода не показывается
         if (Build.VERSION.SDK_INT >= 33 &&
@@ -52,6 +68,11 @@ class MainActivity : Activity() {
         super.onStop()
     }
 
+    private fun setDiagVisible(v: Boolean) {
+        diagBox.visibility = if (v) View.VISIBLE else View.GONE
+        diagToggle.text = if (v) "Скрыть диагностику" else "Показать диагностику"
+    }
+
     private fun onToggle() {
         when (Status.state) {
             State.OFF, State.ERROR -> requestStart()
@@ -61,6 +82,11 @@ class MainActivity : Activity() {
     }
 
     private fun requestStart() {
+        if (Apps.needsChoice(this)) {
+            Toast.makeText(this, "Выберите приложения в настройках", Toast.LENGTH_LONG).show()
+            startActivity(Intent(this, AppsActivity::class.java))
+            return
+        }
         // Системный диалог подтверждения VPN (нужен один раз)
         val consent = VpnService.prepare(this)
         if (consent != null) {
@@ -85,43 +111,54 @@ class MainActivity : Activity() {
         startService(Intent(this, BypassService::class.java).setAction(action))
     }
 
+    private fun circle(color: Int) {
+        power.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(color)
+        }
+    }
+
     private fun render() {
         val d = Status.detail
         val sel = Apps.selected(this)
-        apps.text = if (sel.isEmpty()) "Приложения: все" else "Приложения: выбрано ${sel.size}"
+        val appsText = if (sel.isEmpty()) "Приложения: все" else "Приложения: выбрано ${sel.size}"
         val running = Status.state == State.ON || Status.state == State.SEARCHING
-        next.isEnabled = Status.state == State.ON
-        next.alpha = if (next.isEnabled) 1f else 0.4f
+        next.visibility = if (Status.state == State.ON) View.VISIBLE else View.INVISIBLE
         val stale = if (running && Status.applied != sel) {
-            "\n\nСписок приложений изменён. Выключите и включите обход заново."
+            "\nСписок приложений изменён: выключите и включите обход заново"
         } else {
             ""
         }
+        val head = d.lines().take(2).joinToString("\n")
         when (Status.state) {
             State.OFF -> {
-                button.text = "ВКЛЮЧИТЬ"
-                button.setBackgroundResource(R.drawable.btn_start)
-                status.text = "Выключено" + (lastCrash?.let { "\n\nПрошлый сбой:\n$it" } ?: "")
+                circle(Color.parseColor("#3A4056"))
+                state.text = "Выключено"
+                sub.text = appsText
+                diag.text = lastCrash?.let { "Прошлый сбой:\n$it" } ?: "Пока нет данных"
             }
             State.SEARCHING -> {
-                button.text = "ВЫКЛЮЧИТЬ"
-                button.setBackgroundResource(R.drawable.btn_stop)
-                status.text = "Подбираю способ обхода…\n$d$stale"
+                circle(Color.parseColor("#F5A623"))
+                state.text = "Подбираю способ…"
+                sub.text = head + "\n" + appsText + stale
+                diag.text = d
             }
             State.ON -> {
-                button.text = "ВЫКЛЮЧИТЬ"
-                button.setBackgroundResource(R.drawable.btn_stop)
-                status.text = "Работает\n$d$stale"
+                circle(Color.parseColor("#2ECC71"))
+                state.text = "Работает"
+                sub.text = head + "\n" + appsText + stale
+                diag.text = d
             }
             State.STOPPING -> {
-                button.text = "ВЫКЛЮЧАЮ…"
-                button.setBackgroundResource(R.drawable.btn_stop)
-                status.text = ""
+                circle(Color.parseColor("#3A4056"))
+                state.text = "Выключаю…"
+                sub.text = ""
             }
             State.ERROR -> {
-                button.text = "ВКЛЮЧИТЬ"
-                button.setBackgroundResource(R.drawable.btn_start)
-                status.text = "Ошибка: $d"
+                circle(Color.parseColor("#E5484D"))
+                state.text = "Ошибка"
+                sub.text = "Нажмите, чтобы попробовать снова"
+                diag.text = d
             }
         }
     }

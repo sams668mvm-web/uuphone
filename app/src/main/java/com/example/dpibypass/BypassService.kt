@@ -5,6 +5,8 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.VpnService
 import android.os.Build
 import android.os.Handler
@@ -37,7 +39,8 @@ class BypassService : VpnService() {
         private const val TAG = "DpiBypass"
         private const val CHANNEL = "bypass"
         private const val NOTIF_ID = 1
-        private const val WATCHDOG_MS = 45_000L
+        private const val WATCHDOG_MS = 30_000L
+        private const val NET_DEBOUNCE_MS = 4_000L
 
         // Для выбора стратегии важно, чтобы открывались и сайт, и видеосервер YouTube.
         // Подходит любой HTTP-ответ: нам важно, что TLS-соединение вообще установилось.
@@ -61,6 +64,44 @@ class BypassService : VpnService() {
     private var tun: ParcelFileDescriptor? = null
     private var tunnelUp = false
     private var lastLaunchError = ""
+
+    // Смена сети (Wi-Fi <-> мобильная, другая точка): повод перепроверить способ обхода
+    @Volatile private var netChangedAt = 0L
+    @Volatile private var netStartedAt = 0L
+    private var netCallback: ConnectivityManager.NetworkCallback? = null
+    private var lastNet: Network? = null
+
+    private fun watchNetwork() {
+        try {
+            val cm = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    val prev = lastNet
+                    lastNet = network
+                    // Первое срабатывание сразу после регистрации не считаем сменой сети
+                    if (prev != null && prev != network && System.currentTimeMillis() - netStartedAt > 3000) {
+                        netChangedAt = System.currentTimeMillis()
+                    }
+                }
+            }
+            netStartedAt = System.currentTimeMillis()
+            cm.registerDefaultNetworkCallback(cb)
+            netCallback = cb
+        } catch (e: Throwable) {
+            Log.w(TAG, "network callback", e)
+        }
+    }
+
+    private fun unwatchNetwork() {
+        try {
+            val cb = netCallback ?: return
+            (getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager).unregisterNetworkCallback(cb)
+        } catch (e: Throwable) {
+            Log.w(TAG, "network callback off", e)
+        }
+        netCallback = null
+        lastNet = null
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -113,6 +154,7 @@ class BypassService : VpnService() {
     }
 
     private fun teardown() {
+        unwatchNetwork()
         stopTpws()
         front?.stop()
         front = null
@@ -144,6 +186,7 @@ class BypassService : VpnService() {
         try {
             val prefs = getSharedPreferences("bypass", MODE_PRIVATE)
             front = SocksFront(Strategies.PORT, Strategies.TPWS_PORT).also { it.start() }
+            watchNetwork()
             while (!stopFlag) {
                 val idx = findWorkingStrategy(prefs.getInt("last3", 0))
                 if (idx < 0) {
@@ -166,6 +209,7 @@ class BypassService : VpnService() {
                 var fails = 0
                 var waited = 0L
                 var ticks = 0
+                netChangedAt = 0L
                 while (!stopFlag) {
                     Thread.sleep(500)
                     waited += 500
@@ -189,7 +233,21 @@ class BypassService : VpnService() {
                     }
                     ticks++
                     if (ticks % 4 == 0) Status.set(State.ON, base + diag())
-                    if (manual || waited < WATCHDOG_MS) continue
+                    if (manual || !Apps.autoSelect(this)) continue
+                    val changed = netChangedAt
+                    val netEvent = changed != 0L && System.currentTimeMillis() - changed >= NET_DEBOUNCE_MS
+                    if (netEvent) {
+                        // Сеть сменилась: сразу проверяем, работает ли текущий вариант
+                        netChangedAt = 0L
+                        waited = 0
+                        Status.set(State.ON, "сеть сменилась, проверяю связь\n" + base + diag())
+                        if (check()) {
+                            fails = 0
+                            continue
+                        }
+                        break
+                    }
+                    if (waited < WATCHDOG_MS) continue
                     waited = 0
                     if (check()) {
                         fails = 0
@@ -197,7 +255,7 @@ class BypassService : VpnService() {
                         break
                     }
                 }
-                if (!stopFlag) Status.set(State.SEARCHING, "связь пропала, подбираю заново")
+                if (!stopFlag) Status.set(State.SEARCHING, "связь пропала, подбираю другой вариант")
             }
         } catch (e: InterruptedException) {
             Log.i(TAG, "stopped")

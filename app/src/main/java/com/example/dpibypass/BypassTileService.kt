@@ -34,6 +34,10 @@ class BypassTileService : TileService() {
     }
 
     private fun start() {
+        if (Apps.needsChoice(this)) {
+            openApp()
+            return
+        }
         // Разрешение на VPN выдаётся один раз через окно в самом приложении
         if (VpnService.prepare(this) != null) {
             openApp()
